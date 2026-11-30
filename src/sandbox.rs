@@ -88,16 +88,7 @@ struct SyscallTarget {
 }
 
 /// Get the tracee's target path for the syscall that is about to be executed by the kernel.
-fn get_syscall_targets(pid: Pid) -> Result<Vec<SyscallTarget>> {
-  let regs = match ptrace::getregs(pid) {
-    Ok(regs) => regs,
-    Err(Error::ESRCH) => return Ok(vec![]), // process gone, no targets
-    Err(err) => return Err(err).context("ptrace::getregs"),
-  };
-  if regs.rax != (-(Error::ENOSYS as i32)) as u64 {
-    // This is a syscall-exit-stop, and we have already made the decision of allowing / denying the operation.
-    return Ok(vec![]);
-  }
+fn get_syscall_targets(pid: Pid, regs: &libc::user_regs_struct) -> Result<Vec<SyscallTarget>> {
   match Sysno::new(regs.orig_rax as usize) {
     Some(sysno @ Sysno::open) => {
       let mut path = get_cwd(pid).context("open: get cwd")?;
@@ -262,9 +253,9 @@ fn get_syscall_targets(pid: Pid) -> Result<Vec<SyscallTarget>> {
       let mut newpath = match regs.rdx {
         AT_FDCWD64 | AT_FDCWD => get_cwd(pid).context("linkat: get new cwd")?,
         dirfd => get_fd_path(pid, dirfd as i32)
-          .with_context(|| format!("linkat: get new fd path {:x}", regs.rdi))?,
+          .with_context(|| format!("linkat: get new fd path {:x}", regs.rdx))?,
       };
-      newpath.push(read_path(pid, regs.rsi as u64).context("linkat: get new path")?);
+      newpath.push(read_path(pid, regs.r10 as u64).context("linkat: get new path")?);
       debug!(pid:? = pid, oldpath:?= oldpath, newpath:? = newpath, sysno:?=sysno; "syscall");
       Ok(vec![SyscallTarget {
         operation: Operation::Modify,
@@ -366,7 +357,26 @@ impl std::error::Error for SandboxError {
 
 /// Inspect the tracee's syscall that is about to be executed.
 fn handle_syscall(pid: Pid, options: &Options, capture: &mut Option<EditCapture>) -> Result<()> {
-  let targets = match get_syscall_targets(pid) {
+  if options.observe_only && capture.as_ref().is_none_or(|c| c.is_tainted()) {
+    return Ok(());
+  }
+  let regs = match ptrace::getregs(pid) {
+    Ok(regs) => regs,
+    Err(Error::ESRCH) => return Ok(()),
+    Err(_) if options.observe_only => {
+      *capture = None;
+      return Ok(());
+    }
+    Err(err) => return Err(err).context("ptrace::getregs"),
+  };
+  if regs.rax != (-(Error::ENOSYS as i32)) as u64 {
+    // Syscall-exit-stop: rules were already evaluated at entry.
+    if let Some(capture) = capture {
+      capture.exit(pid, regs.rax as i64);
+    }
+    return Ok(());
+  }
+  let targets = match get_syscall_targets(pid, &regs) {
     Ok(targets) => targets,
     Err(_) if options.observe_only => {
       *capture = None;
@@ -375,7 +385,7 @@ fn handle_syscall(pid: Pid, options: &Options, capture: &mut Option<EditCapture>
     Err(err) => return Err(err).context("get_target_path"),
   };
   if let Some(capture) = capture {
-    observe_edit(pid, &targets, capture);
+    observe_edit_entry(pid, &regs, &targets, capture);
   }
   for target in targets {
     let path_str = match target.path.as_path().to_str() {
@@ -423,15 +433,12 @@ fn handle_syscall(pid: Pid, options: &Options, capture: &mut Option<EditCapture>
   Ok(())
 }
 
-fn observe_edit(pid: Pid, targets: &[SyscallTarget], capture: &mut EditCapture) {
-  let Ok(regs) = ptrace::getregs(pid) else {
-    capture.invalidate();
-    return;
-  };
-  if regs.rax != (-(Error::ENOSYS as i32)) as u64 {
-    capture.exit(pid, regs.rax as i64);
-    return;
-  }
+fn observe_edit_entry(
+  pid: Pid,
+  regs: &libc::user_regs_struct,
+  targets: &[SyscallTarget],
+  capture: &mut EditCapture,
+) {
   let written: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
   let rename = match targets {
     [source, destination]
@@ -465,6 +472,23 @@ extern "C" fn forward_signal(signum: c_int) {
   if let Ok(signal) = Signal::try_from(signum) {
     let err = unsafe { kill(CHILD_PID, signal) };
     debug!(signum, err:? = err, pid:? = unsafe { CHILD_PID }; "sent signal");
+  }
+}
+
+fn resume_tracee(
+  pid: Pid,
+  sig: Option<Signal>,
+  options: &Options,
+  capture: &Option<EditCapture>,
+) -> std::result::Result<(), Error> {
+  let trace_syscalls = !options.observe_only
+    || capture
+      .as_ref()
+      .is_some_and(|capture| !capture.is_tainted());
+  if trace_syscalls {
+    ptrace::syscall(pid, sig)
+  } else {
+    ptrace::cont(pid, sig)
   }
 }
 
@@ -544,7 +568,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
       return Err(err).context("ptrace::setoptions");
     }
   }
-  match ptrace::syscall(main_pid, None) {
+  match resume_tracee(main_pid, None, options, capture) {
     Ok(_) => {}
     Err(Error::ESRCH) => {
       // The child process has already exited.
@@ -563,7 +587,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
           match handle_syscall(pid, options, capture)
             .with_context(|| format!("handle_sigtrap pid={pid}, signum={signum}"))
           {
-            Ok(()) => match ptrace::syscall(pid, None) {
+            Ok(()) => match resume_tracee(pid, None, options, capture) {
               Ok(_) => {}
               Err(Error::ESRCH) => {}
               Err(err) => {
@@ -599,7 +623,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
               return Err(anyhow::Error::new(err).context("setoptions"));
             }
           }
-          match ptrace::syscall(pid, None) {
+          match resume_tracee(pid, None, options, capture) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
@@ -609,7 +633,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
         }
         signum => {
           debug!(signal:?=signum, pid:? = pid; "signal");
-          match ptrace::syscall(pid, Some(signum)) {
+          match resume_tracee(pid, Some(signum), options, capture) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
@@ -623,7 +647,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
         match handle_syscall(pid, options, capture)
           .with_context(|| format!("handle_syscall pid={pid}"))
         {
-          Ok(()) => match ptrace::syscall(pid, None) {
+          Ok(()) => match resume_tracee(pid, None, options, capture) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
@@ -643,13 +667,15 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
         }
       }
 
-      Ok(WaitStatus::PtraceEvent(pid, _sig_num, _data)) => match ptrace::syscall(pid, None) {
-        Ok(_) => {}
-        Err(Error::ESRCH) => {}
-        Err(err) => {
-          return Err(anyhow::Error::new(err).context("failed to continue process"));
+      Ok(WaitStatus::PtraceEvent(pid, _sig_num, _data)) => {
+        match resume_tracee(pid, None, options, capture) {
+          Ok(_) => {}
+          Err(Error::ESRCH) => {}
+          Err(err) => {
+            return Err(anyhow::Error::new(err).context("failed to continue process"));
+          }
         }
-      },
+      }
 
       Ok(WaitStatus::Exited(pid, exit_status)) => {
         debug!(pid:? = pid, exit_status:? = exit_status; "exited");
@@ -663,7 +689,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
         if pid == main_pid {
           return Ok(128 + sig_num as i32);
         }
-        match ptrace::syscall(pid, Some(sig_num)) {
+        match resume_tracee(pid, Some(sig_num), options, capture) {
           Ok(_) => {}
           Err(Error::ESRCH) => {}
           Err(err) => {
@@ -674,7 +700,7 @@ fn run_parent(main_pid: Pid, options: &Options, capture: &mut Option<EditCapture
 
       Ok(status) => {
         debug!(pid:? = main_pid, status:? = status; "wait");
-        match ptrace::syscall(main_pid, None) {
+        match resume_tracee(main_pid, None, options, capture) {
           Ok(_) => {}
           Err(Error::ESRCH) => {}
           Err(err) => {
@@ -1055,8 +1081,12 @@ mod tests {
       "cd / && printf mine >> \"..$OLDPWD/button.txt\"; cd - >/dev/null; sed -i 's/Save/Save changes/' button.txt",
       "printf mine >> /proc/self/cwd/button.txt; sed -i 's/Save/Save changes/' button.txt",
       "ln -s \"$PWD/button.txt\" ../alias-$$ && printf mine >> ../alias-$$; rm ../alias-$$; sed -i 's/Save/Save changes/' button.txt",
+      "printf x >> /proc/self/cwd/other.txt; sed -i 's/Save/Save changes/' button.txt",
+      "ln -s \"$PWD/other.txt\" ../other-alias-$$ && printf x >> ../other-alias-$$; rm ../other-alias-$$; sed -i 's/Save/Save changes/' button.txt",
+      "sed -i 's/Save/Save changes/' button.txt && printf x > extra.txt && sh -c 'echo done >/dev/null'",
     ] {
       std::fs::write(dir.path().join("button.txt"), "Save\n").expect("write fixture");
+      std::fs::write(dir.path().join("other.txt"), "Other\n").expect("write other");
       assert_eq!(run_capturing_shell(dir.path(), script), None, "{script}");
     }
   }

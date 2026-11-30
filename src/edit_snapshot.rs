@@ -89,14 +89,16 @@ struct Rename {
 }
 
 /// Records one rename-based replacement of a small text file under `root`.
-/// Any other workspace mutation, a second edit, or a rename whose result
-/// cannot be confirmed leaves nothing reported.
+/// Any other observed file write, creation, link, unlink, or rename under
+/// `root`, a second edit, or a rename whose result cannot be confirmed leaves
+/// nothing reported. Metadata-only syscalls (such as `mkdir`, `chmod`,
+/// `utimensat`, and `setxattr`) are not traced.
 pub(crate) struct EditCapture {
   options: CaptureOptions,
   pending: HashMap<Pid, Rename>,
   edits: Vec<Rename>,
   touched: Vec<PathBuf>,
-  write_opens: HashMap<Pid, PathBuf>,
+  write_opens: HashSet<Pid>,
   opened_for_write: HashSet<(u64, u64)>,
   tainted: bool,
 }
@@ -108,10 +110,14 @@ impl EditCapture {
       pending: HashMap::new(),
       edits: Vec::new(),
       touched: Vec::new(),
-      write_opens: HashMap::new(),
+      write_opens: HashSet::new(),
       opened_for_write: HashSet::new(),
       tainted: false,
     }
+  }
+
+  pub(crate) fn is_tainted(&self) -> bool {
+    self.tainted
   }
 
   pub(crate) fn invalidate(&mut self) {
@@ -146,8 +152,8 @@ impl EditCapture {
       return;
     }
     if opens_for_write {
-      if let [path] = written {
-        self.write_opens.insert(pid, path.clone());
+      if written.len() == 1 {
+        self.write_opens.insert(pid);
       } else {
         self.tainted = true;
       }
@@ -189,19 +195,19 @@ impl EditCapture {
 
   /// Called at syscall exit with the syscall's return value.
   pub(crate) fn exit(&mut self, pid: Pid, result: i64) {
-    if let Some(path) = self.write_opens.remove(&pid) {
-      if result >= 0 {
-        // Ignore character devices (/dev/tty, /dev/null) so filesystem-root
-        // workspaces still capture edits, and track every other written inode
-        // to catch path aliases (.., symlinks, /proc/self/cwd).
-        match std::fs::metadata(format!("/proc/{pid}/fd/{result}")) {
-          Ok(m) if m.file_type().is_char_device() => {}
-          Ok(m) => {
-            self.opened_for_write.insert((m.dev(), m.ino()));
-            self.record_touched(&path);
-          }
-          Err(_) => self.invalidate(),
+    if self.write_opens.remove(&pid) && result >= 0 {
+      // Ignore character devices (/dev/tty, /dev/null) so filesystem-root
+      // workspaces still capture edits. Resolve the opened fd via procfs so
+      // writes through aliases (/proc/self/cwd, external symlinks, ..) are
+      // still attributed to the workspace, and track every written inode.
+      let fd_path = format!("/proc/{pid}/fd/{result}");
+      match (std::fs::metadata(&fd_path), std::fs::read_link(&fd_path)) {
+        (Ok(m), _) if m.file_type().is_char_device() => {}
+        (Ok(m), Ok(resolved)) => {
+          self.opened_for_write.insert((m.dev(), m.ino()));
+          self.record_touched(&resolved);
         }
+        _ => self.invalidate(),
       }
     }
     if let Some(rename) = self.pending.remove(&pid) {

@@ -70,6 +70,9 @@ jobs:
           npm run build &&
           strip -x *.node
         shell: bash
+      - name: Run Rust tests
+        if: matrix.settings.host == 'ubuntu-22.04'
+        run: cargo test --lib -- --test-threads=1
       - name: Dump GLIBC symbols
         if: matrix.settings.host == 'ubuntu-22.04'
         run: |
