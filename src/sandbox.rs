@@ -462,7 +462,15 @@ fn observe_edit(pid: Pid, targets: &[SyscallTarget], capture: &mut EditCapture) 
     }
     _ => None,
   };
-  capture.entry(pid, &written, rename);
+  if targets.iter().any(|target| target.sysno == Sysno::truncate) {
+    capture.invalidate();
+    return;
+  }
+  let opens_for_write = matches!(
+    targets,
+    [target] if matches!(target.sysno, Sysno::open | Sysno::openat | Sysno::openat2 | Sysno::creat)
+  );
+  capture.entry(pid, &written, rename, opens_for_write);
 }
 
 extern "C" fn forward_signal(signum: c_int) {
@@ -1055,6 +1063,10 @@ mod tests {
       "sed -i 's/Save/Save changes/' button.txt; sed -i 's/changes/edits/' button.txt",
       "printf 'Save changes' > button.txt",
       "printf mine >> button.txt; sed -i 's/Save/Save changes/' button.txt",
+      "printf mine >> ../\"${PWD##*/}\"/button.txt; sed -i 's/Save/Save changes/' button.txt",
+      "cd / && printf mine >> \"..$OLDPWD/button.txt\"; cd - >/dev/null; sed -i 's/Save/Save changes/' button.txt",
+      "printf mine >> /proc/self/cwd/button.txt; sed -i 's/Save/Save changes/' button.txt",
+      "ln -s \"$PWD/button.txt\" ../alias-$$ && printf mine >> ../alias-$$; rm ../alias-$$; sed -i 's/Save/Save changes/' button.txt",
     ] {
       std::fs::write(dir.path().join("button.txt"), "Save\n").expect("write fixture");
       assert_eq!(run_capturing_shell(dir.path(), script), None, "{script}");

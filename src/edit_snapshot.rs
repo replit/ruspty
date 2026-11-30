@@ -97,7 +97,8 @@ pub(crate) struct EditCapture {
   terminal_opens: HashSet<Pid>,
   edits: Vec<Rename>,
   touched: Vec<PathBuf>,
-  written_in_place: Vec<PathBuf>,
+  write_opens: HashSet<Pid>,
+  opened_for_write: HashSet<(u64, u64)>,
   tainted: bool,
 }
 
@@ -109,7 +110,8 @@ impl EditCapture {
       terminal_opens: HashSet::new(),
       edits: Vec::new(),
       touched: Vec::new(),
-      written_in_place: Vec::new(),
+      write_opens: HashSet::new(),
+      opened_for_write: HashSet::new(),
       tainted: false,
     }
   }
@@ -128,14 +130,19 @@ impl EditCapture {
 
   /// Called at syscall entry with the paths the syscall writes or removes.
   /// `rename` is `(source, destination, flags)` for rename-family syscalls.
+  /// `opens_for_write` is set when the syscall returns a writable descriptor.
   pub(crate) fn entry(
     &mut self,
     pid: Pid,
     written: &[PathBuf],
     rename: Option<(&Path, &Path, u64)>,
+    opens_for_write: bool,
   ) {
     if self.tainted {
       return;
+    }
+    if opens_for_write {
+      self.write_opens.insert(pid);
     }
     for path in written {
       if path.starts_with(&self.options.root) {
@@ -149,7 +156,6 @@ impl EditCapture {
       }
     }
     let Some((source_path, destination_path, flags)) = rename else {
-      self.written_in_place.extend_from_slice(written);
       return;
     };
     if !self.in_root(destination_path) && !self.in_root(source_path) {
@@ -189,6 +195,16 @@ impl EditCapture {
         self.invalidate();
       }
     }
+    if self.write_opens.remove(&pid) && result >= 0 {
+      // Paths can alias (`..`, symlinks, /proc/self/cwd), so remember the
+      // inode the descriptor actually refers to.
+      match std::fs::metadata(format!("/proc/{pid}/fd/{result}")) {
+        Ok(m) => {
+          self.opened_for_write.insert((m.dev(), m.ino()));
+        }
+        Err(_) => self.invalidate(),
+      }
+    }
     if let Some(rename) = self.pending.remove(&pid) {
       if result == 0 {
         self.edits.push(rename);
@@ -205,6 +221,7 @@ impl EditCapture {
       || self.tainted
       || !self.pending.is_empty()
       || !self.terminal_opens.is_empty()
+      || !self.write_opens.is_empty()
     {
       return;
     }
@@ -217,7 +234,9 @@ impl EditCapture {
       .touched
       .iter()
       .all(|path| *path == edit.source_path || *path == edit.destination_path)
-      || self.written_in_place.contains(&edit.destination_path)
+      || self
+        .opened_for_write
+        .contains(&(edit.before.metadata.dev(), edit.before.metadata.ino()))
     {
       return;
     }
