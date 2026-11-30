@@ -402,8 +402,8 @@ impl Pty {
   #[napi]
   pub fn take_verified_edit(&mut self) -> Option<String> {
     let socket = self.edit_receiver.take()?;
-    // Two 16 KiB strings may expand sixfold when escaped as JSON.
-    let mut bytes = vec![0; 208 * 1024];
+    // Path + two 16 KiB snapshots + two NUL separators.
+    let mut bytes = vec![0; 40 * 1024];
     let n = socket.recv(&mut bytes).ok()?;
     bytes.truncate(n);
     String::from_utf8(bytes).ok()

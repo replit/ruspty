@@ -94,10 +94,9 @@ struct Rename {
 pub(crate) struct EditCapture {
   options: CaptureOptions,
   pending: HashMap<Pid, Rename>,
-  terminal_opens: HashSet<Pid>,
   edits: Vec<Rename>,
   touched: Vec<PathBuf>,
-  write_opens: HashSet<Pid>,
+  write_opens: HashMap<Pid, PathBuf>,
   opened_for_write: HashSet<(u64, u64)>,
   tainted: bool,
 }
@@ -107,17 +106,12 @@ impl EditCapture {
     Self {
       options,
       pending: HashMap::new(),
-      terminal_opens: HashSet::new(),
       edits: Vec::new(),
       touched: Vec::new(),
-      write_opens: HashSet::new(),
+      write_opens: HashMap::new(),
       opened_for_write: HashSet::new(),
       tainted: false,
     }
-  }
-
-  pub(crate) fn terminal_open(&mut self, pid: Pid) {
-    self.terminal_opens.insert(pid);
   }
 
   pub(crate) fn invalidate(&mut self) {
@@ -126,6 +120,16 @@ impl EditCapture {
 
   fn in_root(&self, path: &Path) -> bool {
     path.starts_with(&self.options.root) && !path.components().any(|c| c == Component::ParentDir)
+  }
+
+  fn record_touched(&mut self, path: &Path) {
+    if path.starts_with(&self.options.root) && !self.touched.iter().any(|p| p == path) {
+      if self.touched.len() == 2 {
+        self.tainted = true;
+        return;
+      }
+      self.touched.push(path.to_path_buf());
+    }
   }
 
   /// Called at syscall entry with the paths the syscall writes or removes.
@@ -142,17 +146,17 @@ impl EditCapture {
       return;
     }
     if opens_for_write {
-      self.write_opens.insert(pid);
+      if let [path] = written {
+        self.write_opens.insert(pid, path.clone());
+      } else {
+        self.tainted = true;
+      }
+      return;
     }
     for path in written {
-      if path.starts_with(&self.options.root) {
-        if !self.touched.contains(path) {
-          if self.touched.len() == 2 {
-            self.tainted = true;
-            return;
-          }
-          self.touched.push(path.clone());
-        }
+      self.record_touched(path);
+      if self.tainted {
+        return;
       }
     }
     let Some((source_path, destination_path, flags)) = rename else {
@@ -185,24 +189,19 @@ impl EditCapture {
 
   /// Called at syscall exit with the syscall's return value.
   pub(crate) fn exit(&mut self, pid: Pid, result: i64) {
-    if self.terminal_opens.remove(&pid) && result >= 0 {
-      // Bash opens /dev/tty for job control. With a filesystem-root workspace,
-      // verify the returned descriptor is the controlling-terminal device before
-      // discounting that open. A filename alone is not evidence.
-      if !std::fs::metadata(format!("/proc/{pid}/fd/{result}"))
-        .is_ok_and(|m| m.file_type().is_char_device() && m.rdev() == libc::makedev(5, 0))
-      {
-        self.invalidate();
-      }
-    }
-    if self.write_opens.remove(&pid) && result >= 0 {
-      // Paths can alias (`..`, symlinks, /proc/self/cwd), so remember the
-      // inode the descriptor actually refers to.
-      match std::fs::metadata(format!("/proc/{pid}/fd/{result}")) {
-        Ok(m) => {
-          self.opened_for_write.insert((m.dev(), m.ino()));
+    if let Some(path) = self.write_opens.remove(&pid) {
+      if result >= 0 {
+        // Ignore character devices (/dev/tty, /dev/null) so filesystem-root
+        // workspaces still capture edits, and track every other written inode
+        // to catch path aliases (.., symlinks, /proc/self/cwd).
+        match std::fs::metadata(format!("/proc/{pid}/fd/{result}")) {
+          Ok(m) if m.file_type().is_char_device() => {}
+          Ok(m) => {
+            self.opened_for_write.insert((m.dev(), m.ino()));
+            self.record_touched(&path);
+          }
+          Err(_) => self.invalidate(),
         }
-        Err(_) => self.invalidate(),
       }
     }
     if let Some(rename) = self.pending.remove(&pid) {
@@ -217,11 +216,7 @@ impl EditCapture {
   /// Writes the edit when exactly one verified replacement explains every
   /// workspace mutation of a successful command.
   pub(crate) fn finish(self, exit_status: i32) {
-    if exit_status != 0
-      || self.tainted
-      || !self.pending.is_empty()
-      || !self.terminal_opens.is_empty()
-      || !self.write_opens.is_empty()
+    if exit_status != 0 || self.tainted || !self.pending.is_empty() || !self.write_opens.is_empty()
     {
       return;
     }
@@ -249,36 +244,16 @@ impl EditCapture {
     let Some(path) = edit.destination_path.to_str() else {
       return;
     };
-    let json = format!(
-      "{{\"path\":{},\"before\":{},\"after\":{}}}",
-      json_string(path),
-      json_string(&edit.before.bytes),
-      json_string(&after.bytes)
-    );
+    let payload = format!("{path}\0{}\0{}", edit.before.bytes, after.bytes);
     unsafe {
       libc::send(
         self.options.output,
-        json.as_ptr().cast(),
-        json.len(),
+        payload.as_ptr().cast(),
+        payload.len(),
         libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
       )
     };
   }
-}
-
-fn json_string(value: &str) -> String {
-  let mut out = String::with_capacity(value.len() + 2);
-  out.push('"');
-  for c in value.chars() {
-    match c {
-      '"' => out.push_str("\\\""),
-      '\\' => out.push_str("\\\\"),
-      c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-      c => out.push(c),
-    }
-  }
-  out.push('"');
-  out
 }
 
 #[cfg(test)]

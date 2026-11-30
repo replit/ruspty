@@ -432,19 +432,6 @@ fn observe_edit(pid: Pid, targets: &[SyscallTarget], capture: &mut EditCapture) 
     capture.exit(pid, regs.rax as i64);
     return;
   }
-  if let [target] = targets {
-    let flags = match target.sysno {
-      Sysno::open => Some(regs.rsi),
-      Sysno::openat => Some(regs.rdx),
-      _ => None,
-    };
-    if target.path == std::path::Path::new("/dev/tty")
-      && flags == Some((OFlag::O_RDWR | OFlag::O_NONBLOCK).bits() as u64)
-    {
-      capture.terminal_open(pid);
-      return;
-    }
-  }
   let written: Vec<PathBuf> = targets.iter().map(|target| target.path.clone()).collect();
   let rename = match targets {
     [source, destination]
@@ -1029,20 +1016,21 @@ mod tests {
     assert_eq!(
       edit,
       format!(
-        "{{\"path\":\"{}\",\"before\":\"<button>Save</button>\\u000a\",\"after\":\"<button>Save changes</button>\\u000a\"}}",
+        "{}\0<button>Save</button>\n\0<button>Save changes</button>\n",
         button.display()
       )
     );
   }
 
   #[test]
-  fn terminal_open_is_not_a_second_edit_in_a_filesystem_root_workspace() {
+  fn char_device_opens_are_not_second_edits_in_a_filesystem_root_workspace() {
     let dir = TempDir::new().unwrap();
-    let write = || std::fs::write(dir.path().join("example.txt"), "before\n").unwrap();
-    let edit = "sed -i 's/before/after/' example.txt && grep -Fx after example.txt";
+    let example = dir.path().join("example.txt");
+    let write = || std::fs::write(&example, "before\n").unwrap();
+    let edit = "sed -i 's/before/after/' example.txt && grep -Fx after example.txt >/dev/null";
     write();
     let record = run_capturing_shell_in_root(dir.path(), Path::new("/"), edit).unwrap();
-    assert!(record.contains(r#""after":"after\u000a""#));
+    assert_eq!(record, format!("{}\0before\n\0after\n", example.display()));
     write();
     assert!(run_capturing_shell_in_root(
       dir.path(),
