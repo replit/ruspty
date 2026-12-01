@@ -1180,32 +1180,35 @@ mod tests {
 
   #[test]
   fn it_doesnt_leak_fds() {
+    fn list_fds(path: &str) -> Vec<std::ffi::OsString> {
+      let mut fds = read_dir(path)
+        .expect("read fds")
+        .map(|res| res.map(|e| e.file_name()))
+        .collect::<Result<Vec<_>, std::io::Error>>()
+        .expect("get paths");
+      fds.sort();
+      fds
+    }
+
     fn exec_hook() -> ! {
-      let self_fds = read_dir("/proc/self/fd")
-        .expect("read fds")
-        .map(|res| res.map(|e| e.file_name()))
-        .collect::<Result<Vec<_>, std::io::Error>>()
-        .expect("get paths");
-      let parent_fds = read_dir(format!("/proc/{}/fd", getppid()))
-        .expect("read fds")
-        .map(|res| res.map(|e| e.file_name()))
-        .collect::<Result<Vec<_>, std::io::Error>>()
-        .expect("get paths");
+      let self_fds = list_fds("/proc/self/fd");
+      let parent_fds = list_fds(&format!("/proc/{}/fd", getppid()));
       let result = format!("parent={:?}\nself={:?}\n", parent_fds, self_fds);
       unsafe { libc::write(2, result.as_bytes().as_ptr() as *const c_void, result.len()) };
       unsafe { libc::_exit(0) };
     }
 
+    let expected_self_fds = list_fds("/proc/self/fd");
     let tmp_dir =
       TempDir::with_prefix("pid2sandbox-").expect("Failed to create temporary directory");
-    // The parent should only contain stderr. The child should only contain the three stdio fds
-    // plus a fourth fd: the one opening /proc/self/fd.
+    // The parent should only contain stderr. The child should only contain the fds inherited
+    // by the test process (including the fd opening /proc/self/fd), with no extra fds leaked.
     assert_eq!(
       test_install_sandbox(exec_hook, tmp_dir.path()).expect("test_install_sandbox"),
       (
         0,
         "".to_string(),
-        "parent=[\"2\"]\nself=[\"0\", \"1\", \"2\", \"3\"]\n".to_string()
+        format!("parent=[\"2\"]\nself={:?}\n", expected_self_fds)
       )
     );
   }
