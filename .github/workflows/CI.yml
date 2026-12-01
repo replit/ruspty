@@ -25,9 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         settings:
-          - host: macos-14-large
+          - host: macos-15-intel
             target: x86_64-apple-darwin
-            description: "macOS 14"
+            description: "macOS 15 Intel"
           - host: macos-latest
             target: aarch64-apple-darwin
             description: "macOS latest"
@@ -101,9 +101,9 @@ jobs:
       fail-fast: false
       matrix:
         settings:
-          - host: macos-14-large
+          - host: macos-15-intel
             target: x86_64-apple-darwin
-            description: "macOS 14"
+            description: "macOS 15 Intel"
           - host: macos-latest
             target: aarch64-apple-darwin
             description: "macOS latest"
