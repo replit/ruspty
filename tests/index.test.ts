@@ -915,6 +915,84 @@ describe('sandbox opts', { repeats: 10 }, async () => {
     expect(buffer.trimEnd()).toBe('');
     await vi.waitFor(() => expect(getOpenFds()).toStrictEqual(oldFds));
   });
+
+  testSkipOnDarwin('captures one verified rename edit', async () => {
+    const oldFds = getOpenFds();
+    const onExit = vi.fn();
+    const filePath = `${tempDirPath}/button.txt`;
+    await writeFile(filePath, '<button>Save</button>\n');
+
+    const pty = new Pty({
+      command: 'sh',
+      args: ['-c', `sed -i 's/Save/Save changes/' ${filePath}`],
+      dir: tempDirPath,
+      verifiedEditRoot: tempDirPath,
+      envs: process.env.PATH ? { PATH: process.env.PATH } : {},
+      onExit,
+    });
+
+    pty.read.resume();
+    await vi.waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+    expect(onExit).toHaveBeenCalledWith(null, 0);
+    expect(pty.takeVerifiedEdit()).toBe(
+      `${filePath}\0<button>Save</button>\n\0<button>Save changes</button>\n`,
+    );
+    expect(pty.takeVerifiedEdit()).toBeNull();
+    await vi.waitFor(() => expect(getOpenFds()).toStrictEqual(oldFds));
+  });
+
+  testSkipOnDarwin(
+    'returns null from takeVerifiedEdit when verifiedEditRoot is unset',
+    async () => {
+      const oldFds = getOpenFds();
+      const onExit = vi.fn();
+      const filePath = `${tempDirPath}/button.txt`;
+      await writeFile(filePath, '<button>Save</button>\n');
+
+      const pty = new Pty({
+        command: 'sh',
+        args: ['-c', `sed -i 's/Save/Save changes/' ${filePath}`],
+        dir: tempDirPath,
+        envs: process.env.PATH ? { PATH: process.env.PATH } : {},
+        onExit,
+      });
+
+      pty.read.resume();
+      await vi.waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+      expect(onExit).toHaveBeenCalledWith(null, 0);
+      expect(pty.takeVerifiedEdit()).toBeNull();
+      await vi.waitFor(() => expect(getOpenFds()).toStrictEqual(oldFds));
+    },
+  );
+
+  testSkipOnDarwin(
+    'returns null from takeVerifiedEdit when a second file is written',
+    async () => {
+      const oldFds = getOpenFds();
+      const onExit = vi.fn();
+      const filePath = `${tempDirPath}/button.txt`;
+      const otherPath = `${tempDirPath}/other.txt`;
+      await writeFile(filePath, '<button>Save</button>\n');
+
+      const pty = new Pty({
+        command: 'sh',
+        args: [
+          '-c',
+          `sed -i 's/Save/Save changes/' ${filePath} && printf extra > ${otherPath}`,
+        ],
+        dir: tempDirPath,
+        verifiedEditRoot: tempDirPath,
+        envs: process.env.PATH ? { PATH: process.env.PATH } : {},
+        onExit,
+      });
+
+      pty.read.resume();
+      await vi.waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+      expect(onExit).toHaveBeenCalledWith(null, 0);
+      expect(pty.takeVerifiedEdit()).toBeNull();
+      await vi.waitFor(() => expect(getOpenFds()).toStrictEqual(oldFds));
+    },
+  );
 });
 
 describe('pipeOutput', { repeats: 50 }, () => {
