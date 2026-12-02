@@ -258,8 +258,11 @@ export function getSandboxBinaryPath(): string {
   if (existsSync(local)) {
     return local;
   }
+  // A non-literal specifier keeps bundlers that copy the binary next to their
+  // output from trying to resolve the platform package at build time.
+  const platformPackage = '@replit/ruspty-linux-x64-gnu';
   return join(
-    dirname(require.resolve('@replit/ruspty-linux-x64-gnu/package.json')),
+    dirname(require.resolve(`${platformPackage}/package.json`)),
     'ruspty-sandbox',
   );
 }
