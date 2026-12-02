@@ -197,3 +197,4 @@ Cargo.lock
 
 *.node
 /.direnv
+/ruspty-sandbox

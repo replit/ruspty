@@ -38,6 +38,7 @@
     "artifacts": "napi artifacts",
     "build": "napi build --platform --release && npm run build:wrapper && npm run format",
     "build:wrapper": "tsup",
+    "build:sandbox": "RUSTFLAGS='-C target-feature=+crt-static' cargo build --release --bin ruspty-sandbox --target x86_64-unknown-linux-gnu && cp target/x86_64-unknown-linux-gnu/release/ruspty-sandbox .",
     "prepublishOnly": "napi prepublish -t npm",
     "test": "vitest run",
     "test:ci": "vitest --reporter=verbose --reporter=github-actions --allowOnly run",
