@@ -25,8 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         settings:
-          - host: macos-14-large
+          - host: macos-15-intel
             target: x86_64-apple-darwin
+            # Keep "macOS 14" so the job name matches main branch protection's required check.
             description: "macOS 14"
           - host: macos-latest
             target: aarch64-apple-darwin
@@ -108,8 +109,9 @@ jobs:
       fail-fast: false
       matrix:
         settings:
-          - host: macos-14-large
+          - host: macos-15-intel
             target: x86_64-apple-darwin
+            # Keep "macOS 14" so the job name matches main branch protection's required check.
             description: "macOS 14"
           - host: macos-latest
             target: aarch64-apple-darwin
