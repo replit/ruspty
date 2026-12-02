@@ -1,4 +1,6 @@
+import { existsSync } from 'node:fs';
 import { Socket } from 'node:net';
+import { dirname, join } from 'node:path';
 import { type Readable, type Writable } from 'node:stream';
 import { ReadStream } from 'node:tty';
 import {
@@ -237,3 +239,30 @@ export const setCloseOnExec = rawSetCloseOnExec;
  * FD_CLOEXEC` under the covers.
  */
 export const getCloseOnExec = rawGetCloseOnExec;
+
+/**
+ * Path to the `ruspty-sandbox` executable, which runs a command under the same sandbox as the
+ * `sandbox` option of `Pty`, for supervisors that start processes themselves:
+ *
+ * `ruspty-sandbox --rules <JSON of SandboxOptions.rules> [--apparmor-profile <name>] -- <command> [args...]`
+ *
+ * Unlike `Pty`, it uses no PTY and joins no cgroup: stdio is inherited, the command's exit status
+ * becomes its own, and a rule violation prints the rule's message and exits with 254. Only built
+ * for Linux x64.
+ */
+export function getSandboxBinaryPath(): string {
+  if (process.platform !== 'linux' || process.arch !== 'x64') {
+    throw new Error('ruspty-sandbox is only available on Linux x64');
+  }
+  const local = join(__dirname, 'ruspty-sandbox');
+  if (existsSync(local)) {
+    return local;
+  }
+  // A non-literal specifier keeps bundlers that copy the binary next to their
+  // output from trying to resolve the platform package at build time.
+  const platformPackage = '@replit/ruspty-linux-x64-gnu';
+  return join(
+    dirname(require.resolve(`${platformPackage}/package.json`)),
+    'ruspty-sandbox',
+  );
+}

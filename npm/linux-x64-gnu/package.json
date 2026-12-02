@@ -9,7 +9,8 @@
   ],
   "main": "ruspty.linux-x64-gnu.node",
   "files": [
-    "ruspty.linux-x64-gnu.node"
+    "ruspty.linux-x64-gnu.node",
+    "ruspty-sandbox"
   ],
   "license": "MIT",
   "engines": {

@@ -24,6 +24,34 @@ read.on('data', (chunk) => {
 write.write('echo hello\n');
 ```
 
+## Sandboxing a process without a PTY
+
+On Linux x64, the platform package also ships `ruspty-sandbox`, which runs a command under the
+same rules as the `sandbox` option of `Pty`, for supervisors that start processes themselves:
+
+```ts
+const { getSandboxBinaryPath } = require('@replit/ruspty');
+
+spawn(getSandboxBinaryPath(), [
+  '--rules',
+  JSON.stringify([
+    {
+      operation: 'Modify',
+      prefixes: ['/repo/.git/'],
+      message: 'Writing to .git is not allowed.',
+    },
+  ]),
+  '--',
+  'npm',
+  'run',
+  'build',
+]);
+```
+
+It uses no PTY and joins no cgroup: stdio is inherited, the command's exit status becomes its own,
+and a rule violation prints the rule's message to stderr and exits with 254. Build it locally with
+`npm run build:sandbox`.
+
 ## Local Development
 
 - `npm install`
