@@ -19,7 +19,7 @@ use nix::libc::{self, c_int};
 use nix::sys::prctl::set_name;
 use nix::sys::ptrace;
 use nix::sys::signal::{kill, raise, signal, sigprocmask, SigSet, SigmaskHow, Signal};
-use nix::sys::wait::{wait, waitpid, WaitStatus};
+use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{fork, ForkResult, Pid};
 use nix::Error;
 use syscalls::x86_64::Sysno;
@@ -417,6 +417,33 @@ extern "C" fn forward_signal(signum: c_int) {
   }
 }
 
+/// What [wait_any] observed.
+enum Waited {
+  Status(WaitStatus),
+  /// A signal-delivery-stop for a signal [Signal] cannot represent (a real-time signal).
+  RawSignalStop(Pid, c_int),
+  /// A process killed by a signal [Signal] cannot represent.
+  RawSignalDeath(Pid, c_int),
+}
+
+/// Like [nix::sys::wait::wait], which fails with EINVAL when a process stops for or is killed by a
+/// real-time signal, losing the status. Runtimes like .NET send those to their own threads.
+fn wait_any() -> nix::Result<Waited> {
+  let mut status: c_int = 0;
+  let pid = Error::result(unsafe { libc::waitpid(-1, &mut status, 0) })?;
+  let pid = Pid::from_raw(pid);
+  if libc::WIFSTOPPED(status) && (status >> 16) == 0 {
+    let signum = libc::WSTOPSIG(status);
+    if signum != libc::SIGTRAP | 0x80 && Signal::try_from(signum).is_err() {
+      return Ok(Waited::RawSignalStop(pid, signum));
+    }
+  }
+  if libc::WIFSIGNALED(status) && Signal::try_from(libc::WTERMSIG(status)).is_err() {
+    return Ok(Waited::RawSignalDeath(pid, libc::WTERMSIG(status)));
+  }
+  WaitStatus::from_raw(pid, status).map(Waited::Status)
+}
+
 /// Run the tracee under the sandbox.
 fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
   set_name(CStr::from_bytes_with_nul(b"sandbox\0").context("create process name")?)
@@ -499,7 +526,36 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
   }
 
   loop {
-    match wait() {
+    let status = match wait_any() {
+      Ok(Waited::RawSignalStop(pid, signum)) => {
+        debug!(signal = signum, pid:? = pid; "signal");
+        let res = unsafe {
+          libc::ptrace(
+            libc::PTRACE_SYSCALL,
+            pid.as_raw(),
+            std::ptr::null_mut::<libc::c_void>(),
+            signum as libc::c_long,
+          )
+        };
+        match Error::result(res) {
+          Ok(_) | Err(Error::ESRCH) => {}
+          Err(err) => {
+            return Err(anyhow::Error::new(err).context("failed to continue process"));
+          }
+        }
+        continue;
+      }
+      Ok(Waited::RawSignalDeath(pid, signum)) => {
+        debug!(pid:? = pid, signal = signum; "signaled");
+        if pid == main_pid {
+          return Ok(128 + signum);
+        }
+        continue;
+      }
+      Ok(Waited::Status(status)) => Ok(status),
+      Err(err) => Err(err),
+    };
+    match status {
       Ok(WaitStatus::Stopped(pid, sig_num)) => match sig_num {
         signum @ Signal::SIGTRAP => {
           debug!(signal:?=signum, pid:? = pid; "signal");
@@ -630,8 +686,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
       }
 
       Err(err) => {
-        error!("Some kind of error - {:?}", err);
-        break;
+        return Err(anyhow::Error::new(err).context("wait"));
       }
     }
   }
