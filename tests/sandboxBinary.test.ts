@@ -71,6 +71,22 @@ describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
     expect(existsSync(join(dir, 'protected', 'allowed', 'file'))).toBe(true);
   });
 
+  test('passes real-time signals through to the command', () => {
+    const result = run(
+      'trap "echo got" RTMIN; sleep 5 & kill -RTMIN $$; kill $! && echo after; exit 7',
+    );
+
+    expect(result.status).toBe(7);
+    expect(result.stdout).toBe('got\nafter\n');
+  });
+
+  test('reports death by a real-time signal', () => {
+    const result = run('kill -RTMIN $$; echo unreachable');
+
+    expect(result.status).toBe(128 + 34);
+    expect(result.stdout).toBe('');
+  });
+
   test('accepts an AppArmor profile', () => {
     const result = run('exit 0', ['--apparmor-profile', 'unconfined']);
 
