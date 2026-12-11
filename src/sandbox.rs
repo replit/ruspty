@@ -86,6 +86,22 @@ struct SyscallTarget {
 
 /// Get the tracee's target path for the syscall that is about to be executed by the kernel.
 fn get_syscall_targets(pid: Pid) -> Result<Vec<SyscallTarget>> {
+  match read_syscall_targets(pid) {
+    // Only a SIGKILL takes the tracee out of its syscall-stop without us restarting it, so ESRCH
+    // while reading its memory means it will never run the syscall: there is nothing to check.
+    Err(err)
+      if err
+        .chain()
+        .any(|cause| cause.downcast_ref::<Error>() == Some(&Error::ESRCH)) =>
+    {
+      debug!(pid:? = pid, error:? = err; "tracee killed mid-syscall");
+      Ok(vec![])
+    }
+    result => result,
+  }
+}
+
+fn read_syscall_targets(pid: Pid) -> Result<Vec<SyscallTarget>> {
   let regs = match ptrace::getregs(pid) {
     Ok(regs) => regs,
     Err(Error::ESRCH) => return Ok(vec![]), // process gone, no targets
