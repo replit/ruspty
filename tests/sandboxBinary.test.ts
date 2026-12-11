@@ -87,6 +87,19 @@ describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
     expect(result.stdout).toBe('');
   });
 
+  test('keeps running when children are killed mid-syscall', () => {
+    const result = run(
+      'for i in $(seq 100); do ' +
+        'for j in 1 2 3 4; do (while :; do : > f$j; done) & done; ' +
+        'sleep 0.01; kill -9 $(jobs -p); wait; ' +
+        'done 2>/dev/null; echo done',
+    );
+
+    expect(result.stderr).not.toContain('ESRCH');
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('done\n');
+  }, 60_000);
+
   test('accepts an AppArmor profile', () => {
     const result = run('exit 0', ['--apparmor-profile', 'unconfined']);
 
