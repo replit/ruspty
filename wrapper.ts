@@ -189,6 +189,12 @@ export class Pty {
       return;
     }
 
+    if (!Number.isInteger(size.cols) || !Number.isInteger(size.rows)) {
+      throw new RangeError(
+        `Size (${size.rows}x${size.cols}) out of range: rows and cols must be integers`,
+      );
+    }
+
     if (
       size.cols < MIN_U16_VALUE ||
       size.cols > MAX_U16_VALUE ||
