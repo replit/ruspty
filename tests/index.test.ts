@@ -263,6 +263,29 @@ describe('PTY', { repeats: 500 }, () => {
     await vi.waitFor(() => expect(getOpenFds()).toStrictEqual(oldFds));
   });
 
+  test('rejects non-integer terminal dimensions', async () => {
+    const onExit = vi.fn();
+    const pty = new Pty({
+      command: 'echo',
+      args: ['done'],
+      onExit,
+    });
+
+    pty.read.on('data', () => {});
+
+    for (const size of [
+      { rows: 24.5, cols: 80 },
+      { rows: 24, cols: 80.5 },
+      { rows: Number.NaN, cols: 80 },
+      { rows: 24, cols: Number.NaN },
+    ]) {
+      expect(() => pty.resize(size)).toThrow(RangeError);
+    }
+
+    await vi.waitFor(() => expect(onExit).toHaveBeenCalledTimes(1));
+    expect(onExit).toHaveBeenCalledWith(null, 0);
+  });
+
   test("resize after exit shouldn't throw", async () => {
     const onExit = vi.fn();
     const pty = new Pty({
