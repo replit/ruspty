@@ -24,6 +24,8 @@ export interface SandboxRule {
 /** Options for the sandbox. */
 export interface SandboxOptions {
   rules: Array<SandboxRule>;
+  /** Use seccomp to select syscall stops. Sets no_new_privs for the command and its descendants. */
+  selectiveTracing?: boolean;
 }
 /** The options that can be passed to the constructor of Pty. */
 export interface PtyOptions {

@@ -8,7 +8,10 @@ import { getSandboxBinaryPath, type SandboxRule } from '../wrapper';
 
 const IS_LINUX_X64 = process.platform === 'linux' && process.arch === 'x64';
 
-describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
+const suite = describe.runIf(IS_LINUX_X64).each([false, true]);
+
+suite('ruspty-sandbox binary (selective: %s)', (selective) => {
+  const tracing = selective ? ['--selective-tracing'] : [];
   let dir: string;
   let rules: Array<SandboxRule>;
 
@@ -37,7 +40,16 @@ describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
   function run(script: string, args: Array<string> = []) {
     return spawnSync(
       getSandboxBinaryPath(),
-      ['--rules', JSON.stringify(rules), ...args, '--', 'sh', '-c', script],
+      [
+        ...tracing,
+        '--rules',
+        JSON.stringify(rules),
+        ...args,
+        '--',
+        'sh',
+        '-c',
+        script,
+      ],
       { cwd: dir, encoding: 'utf8', input: 'from stdin' },
     );
   }
@@ -96,7 +108,13 @@ describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
   test('exits with 127 when the command does not exist', () => {
     const result = spawnSync(
       getSandboxBinaryPath(),
-      ['--rules', JSON.stringify(rules), '--', 'ruspty-no-such-command'],
+      [
+        ...tracing,
+        '--rules',
+        JSON.stringify(rules),
+        '--',
+        'ruspty-no-such-command',
+      ],
       { encoding: 'utf8' },
     );
 

@@ -244,8 +244,9 @@ export const getCloseOnExec = rawGetCloseOnExec;
  * Path to the `ruspty-sandbox` executable, which runs a command under the same sandbox as the
  * `sandbox` option of `Pty`, for supervisors that start processes themselves:
  *
- * `ruspty-sandbox --rules <JSON of SandboxOptions.rules> [--apparmor-profile <name>] -- <command> [args...]`
+ * `ruspty-sandbox --rules <JSON of SandboxOptions.rules> [--selective-tracing] [--apparmor-profile <name>] -- <command> [args...]`
  *
+ * `--selective-tracing` uses seccomp and sets no_new_privs for the command and its descendants.
  * Unlike `Pty`, it uses no PTY and joins no cgroup: stdio is inherited, the command's exit status
  * becomes its own, and a rule violation prints the rule's message and exits with 254. Only built
  * for Linux x64.

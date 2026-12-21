@@ -1,7 +1,7 @@
 //! Run a command under the same ptrace sandbox that `Pty` installs, without a PTY or a cgroup.
 //!
 //! ```text
-//! ruspty-sandbox --rules <json> [--apparmor-profile <name>] -- <command> [args...]
+//! ruspty-sandbox --rules <json> [--selective-tracing] [--apparmor-profile <name>] -- <command> [args...]
 //! ```
 //!
 //! `<json>` is the `rules` array of `SandboxOptions`, e.g.
@@ -28,7 +28,7 @@ fn main() {
     Err(err) => {
       eprintln!("ruspty-sandbox: {err:#}");
       eprintln!(
-        "usage: ruspty-sandbox --rules <json> [--apparmor-profile <name>] -- <command> [args...]"
+        "usage: ruspty-sandbox --rules <json> [--selective-tracing] [--apparmor-profile <name>] -- <command> [args...]"
       );
       unsafe { libc::_exit(2) };
     }
@@ -63,11 +63,13 @@ fn main() {
 fn parse_args(args: &[String]) -> anyhow::Result<(sandbox::Options, Option<String>, Vec<String>)> {
   use anyhow::{bail, Context};
 
+  let mut selective_tracing = false;
   let mut rules = None;
   let mut apparmor_profile = None;
   let mut iter = args.iter();
   while let Some(arg) = iter.next() {
     match arg.as_str() {
+      "--selective-tracing" => selective_tracing = true,
       "--rules" => {
         let json = iter.next().context("--rules needs a value")?;
         rules = Some(parse_rules(json).context("invalid --rules")?);
@@ -86,7 +88,14 @@ fn parse_args(args: &[String]) -> anyhow::Result<(sandbox::Options, Option<Strin
           bail!("missing command after --");
         }
         let rules = rules.context("--rules is required")?;
-        return Ok((sandbox::Options { rules }, apparmor_profile, command));
+        return Ok((
+          sandbox::Options {
+            rules,
+            selective_tracing,
+          },
+          apparmor_profile,
+          command,
+        ));
       }
       other => bail!("unexpected argument {other:?}"),
     }
