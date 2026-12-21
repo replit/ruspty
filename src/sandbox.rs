@@ -1,7 +1,11 @@
 /// A minimalistic ptrace-based sandbox.
 ///
-/// Selective tracing uses seccomp events without requiring a notification listener.
-/// This sandbox is intended to prevent accidents, not to be a security boundary.
+/// Modern (2025-era) sandboxes should use seccomp-bpf + user notification, but at Replit, there's
+/// already one such sandbox in use, so it cannot be used. Instead, an old (2000s-era) ptrace-based
+/// sandbox is used. It is not intended to be secure, just to prevent accidents.
+///
+/// ptrace alone stops the tracee twice per syscall. When the process already has `no_new_privs`,
+/// which lets it install a seccomp filter, it only stops at the syscalls the sandbox inspects.
 ///
 /// Note that it is important for this whole library to consistently use [nix::libc::_exit] instead
 /// of [std::process:exit], because the latter runs atexit handlers, which will cause the process
@@ -15,7 +19,7 @@ use anyhow::{Context, Result};
 use log::{debug, error};
 use nix::fcntl::OFlag;
 use nix::libc::{self, c_int};
-use nix::sys::prctl::set_name;
+use nix::sys::prctl::{get_no_new_privs, set_name};
 use nix::sys::ptrace;
 use nix::sys::signal::{kill, raise, signal, sigprocmask, SigSet, SigmaskHow, Signal};
 use nix::sys::wait::{waitpid, WaitStatus};
@@ -27,6 +31,62 @@ const AT_FDCWD: u64 = 0xffffff9c;
 const AT_FDCWD64: u64 = 0xffffffffffffff9c;
 
 static mut CHILD_PID: Pid = Pid::from_raw(-1);
+
+/// The syscalls that [get_syscall_targets] inspects.
+const TRACED_SYSCALLS: [Sysno; 15] = [
+  Sysno::open,
+  Sysno::truncate,
+  Sysno::rmdir,
+  Sysno::rename,
+  Sysno::creat,
+  Sysno::link,
+  Sysno::unlink,
+  Sysno::symlink,
+  Sysno::openat,
+  Sysno::unlinkat,
+  Sysno::renameat,
+  Sysno::linkat,
+  Sysno::symlinkat,
+  Sysno::renameat2,
+  Sysno::openat2,
+];
+
+/// Install a seccomp filter that stops the tracee at [TRACED_SYSCALLS] and nowhere else.
+fn install_trace_filter() -> Result<()> {
+  let instruction = |code, jf, k| libc::sock_filter {
+    code: code as u16,
+    jt: 0,
+    jf,
+    k,
+  };
+  // There is no architecture check: get_syscall_targets reads the same raw syscall number.
+  let nr = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
+  let mut filter = vec![instruction(
+    libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+    0,
+    nr,
+  )];
+  for sysno in TRACED_SYSCALLS {
+    // Skip the next instruction unless this is the syscall.
+    let jeq = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    filter.push(instruction(jeq, 1, sysno.id() as u32));
+    filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_TRACE));
+  }
+  filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_ALLOW));
+  let program = libc::sock_fprog {
+    len: filter.len() as u16,
+    filter: filter.as_mut_ptr(),
+  };
+  Error::result(unsafe {
+    libc::prctl(
+      libc::PR_SET_SECCOMP,
+      libc::SECCOMP_MODE_FILTER,
+      &program as *const libc::sock_fprog,
+    )
+  })
+  .context("install seccomp filter")?;
+  Ok(())
+}
 
 /// Read a path (a NUL-terminated string) from the tracee.
 fn read_path(pid: Pid, mut addr: u64) -> Result<PathBuf> {
@@ -83,73 +143,6 @@ struct SyscallTarget {
   path: PathBuf,
 }
 
-// Keep this in sync with get_syscall_targets. Leave path and open flag checks to the tracer.
-fn install_trace_filter() -> Result<()> {
-  use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W};
-  const AUDIT_ARCH_X86_64: u32 = 0xc000003e;
-  const SYSCALLS: &[Sysno] = &[
-    Sysno::open,
-    Sysno::openat,
-    Sysno::openat2,
-    Sysno::creat,
-    Sysno::truncate,
-    Sysno::rename,
-    Sysno::renameat,
-    Sysno::renameat2,
-    Sysno::rmdir,
-    Sysno::unlink,
-    Sysno::unlinkat,
-    Sysno::link,
-    Sysno::linkat,
-    Sysno::symlink,
-    Sysno::symlinkat,
-  ];
-  let load = |offset| libc::sock_filter {
-    code: (BPF_LD | BPF_W | BPF_ABS) as u16,
-    jt: 0,
-    jf: 0,
-    k: offset as u32,
-  };
-  let eq = |k, jt, jf| libc::sock_filter {
-    code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
-    jt,
-    jf,
-    k,
-  };
-  let ret = |k| libc::sock_filter {
-    code: (BPF_RET | BPF_K) as u16,
-    jt: 0,
-    jf: 0,
-    k,
-  };
-  let mut filter = [ret(libc::SECCOMP_RET_TRACE); SYSCALLS.len() + 6];
-  // Other architectures still stop for inspection rather than using x86-64 syscall numbers.
-  filter[0] = load(std::mem::offset_of!(libc::seccomp_data, arch));
-  filter[1] = eq(AUDIT_ARCH_X86_64, 1, 0);
-  filter[2] = ret(libc::SECCOMP_RET_TRACE);
-  filter[3] = load(std::mem::offset_of!(libc::seccomp_data, nr));
-  for (i, &sysno) in SYSCALLS.iter().enumerate() {
-    filter[i + 4] = eq(sysno as u32, (SYSCALLS.len() - i) as u8, 0);
-  }
-  filter[SYSCALLS.len() + 4] = ret(libc::SECCOMP_RET_ALLOW);
-  filter[SYSCALLS.len() + 5] = ret(libc::SECCOMP_RET_TRACE);
-  let program = libc::sock_fprog {
-    len: filter.len() as u16,
-    filter: filter.as_mut_ptr(),
-  };
-  nix::sys::prctl::set_no_new_privs().context("set no_new_privs")?;
-  Error::result(unsafe {
-    libc::syscall(
-      libc::SYS_seccomp,
-      libc::SECCOMP_SET_MODE_FILTER,
-      0,
-      &program,
-    )
-  })
-  .context("install syscall trace filter")?;
-  Ok(())
-}
-
 /// Get the tracee's target path for the syscall that is about to be executed by the kernel.
 fn get_syscall_targets(pid: Pid) -> Result<Vec<SyscallTarget>> {
   let regs = match ptrace::getregs(pid) {
@@ -161,7 +154,7 @@ fn get_syscall_targets(pid: Pid) -> Result<Vec<SyscallTarget>> {
     // This is a syscall-exit-stop, and we have already made the decision of allowing / denying the operation.
     return Ok(vec![]);
   }
-  match Sysno::new(regs.orig_rax as usize) {
+  match Sysno::new(regs.orig_rax as usize).filter(|sysno| TRACED_SYSCALLS.contains(sysno)) {
     Some(sysno @ Sysno::open) => {
       let mut path = get_cwd(pid).context("open: get cwd")?;
       path.push(read_path(pid, regs.rdi as u64).context("open: read path")?);
@@ -511,7 +504,7 @@ fn wait_any() -> nix::Result<Waited> {
 }
 
 /// Run the tracee under the sandbox.
-fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
+fn run_parent(main_pid: Pid, options: &Options, filtered: bool) -> Result<i32> {
   set_name(CStr::from_bytes_with_nul(b"sandbox\0").context("create process name")?)
     .context("set process name")?;
   unsafe {
@@ -562,19 +555,32 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
     | WaitStatus::PtraceEvent(..)
     | WaitStatus::PtraceSyscall(..) => {}
   }
-  let mut trace_options = ptrace::Options::PTRACE_O_TRACESYSGOOD
-    | ptrace::Options::PTRACE_O_TRACEFORK
-    | ptrace::Options::PTRACE_O_TRACEVFORK
-    | ptrace::Options::PTRACE_O_TRACECLONE
-    | ptrace::Options::PTRACE_O_EXITKILL
-    | ptrace::Options::PTRACE_O_TRACEEXIT;
-  let resume = if options.selective_tracing {
-    trace_options |= ptrace::Options::PTRACE_O_TRACESECCOMP;
-    ptrace::cont::<Option<Signal>>
+  // With the seccomp filter, PTRACE_CONT only stops at the syscalls that the filter traces.
+  let (request, seccomp_option) = if filtered {
+    (libc::PTRACE_CONT, ptrace::Options::PTRACE_O_TRACESECCOMP)
   } else {
-    ptrace::syscall::<Option<Signal>>
+    (libc::PTRACE_SYSCALL, ptrace::Options::empty())
   };
-  match ptrace::setoptions(main_pid, trace_options) {
+  let resume = |pid: Pid, signum: c_int| {
+    Error::result(unsafe {
+      libc::ptrace(
+        request,
+        pid.as_raw(),
+        std::ptr::null_mut::<libc::c_void>(),
+        signum as libc::c_long,
+      )
+    })
+  };
+  match ptrace::setoptions(
+    main_pid,
+    ptrace::Options::PTRACE_O_TRACESYSGOOD
+      | ptrace::Options::PTRACE_O_TRACEFORK
+      | ptrace::Options::PTRACE_O_TRACEVFORK
+      | ptrace::Options::PTRACE_O_TRACECLONE
+      | ptrace::Options::PTRACE_O_EXITKILL
+      | ptrace::Options::PTRACE_O_TRACEEXIT
+      | seccomp_option,
+  ) {
     Ok(_) => {}
     Err(Error::ESRCH) => {
       // The child process has already exited.
@@ -584,7 +590,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
       return Err(err).context("ptrace::setoptions");
     }
   }
-  match resume(main_pid, None) {
+  match resume(main_pid, 0) {
     Ok(_) => {}
     Err(Error::ESRCH) => {
       // The child process has already exited.
@@ -599,19 +605,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
     let status = match wait_any() {
       Ok(Waited::RawSignalStop(pid, signum)) => {
         debug!(signal = signum, pid:? = pid; "signal");
-        let res = unsafe {
-          libc::ptrace(
-            if options.selective_tracing {
-              libc::PTRACE_CONT
-            } else {
-              libc::PTRACE_SYSCALL
-            },
-            pid.as_raw(),
-            std::ptr::null_mut::<libc::c_void>(),
-            signum as libc::c_long,
-          )
-        };
-        match Error::result(res) {
+        match resume(pid, signum) {
           Ok(_) | Err(Error::ESRCH) => {}
           Err(err) => {
             return Err(anyhow::Error::new(err).context("failed to continue process"));
@@ -636,7 +630,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
           match handle_syscall(pid, options)
             .with_context(|| format!("handle_sigtrap pid={pid}, signum={signum}"))
           {
-            Ok(()) => match resume(pid, None) {
+            Ok(()) => match resume(pid, 0) {
               Ok(_) => {}
               Err(Error::ESRCH) => {}
               Err(err) => {
@@ -657,14 +651,23 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
         }
         signum @ Signal::SIGSTOP => {
           debug!(signal:?=signum, pid:? = pid; "signal");
-          match ptrace::setoptions(pid, trace_options) {
+          match ptrace::setoptions(
+            pid,
+            ptrace::Options::PTRACE_O_TRACESYSGOOD
+              | ptrace::Options::PTRACE_O_TRACEFORK
+              | ptrace::Options::PTRACE_O_TRACEVFORK
+              | ptrace::Options::PTRACE_O_TRACECLONE
+              | ptrace::Options::PTRACE_O_EXITKILL
+              | ptrace::Options::PTRACE_O_TRACEEXIT
+              | seccomp_option,
+          ) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
               return Err(anyhow::Error::new(err).context("setoptions"));
             }
           }
-          match resume(pid, None) {
+          match resume(pid, 0) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
@@ -674,7 +677,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
         }
         signum => {
           debug!(signal:?=signum, pid:? = pid; "signal");
-          match resume(pid, Some(signum)) {
+          match resume(pid, signum as c_int) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
@@ -687,7 +690,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
       Ok(WaitStatus::PtraceSyscall(pid))
       | Ok(WaitStatus::PtraceEvent(pid, _, libc::PTRACE_EVENT_SECCOMP)) => {
         match handle_syscall(pid, options).with_context(|| format!("handle_syscall pid={pid}")) {
-          Ok(()) => match resume(pid, None) {
+          Ok(()) => match resume(pid, 0) {
             Ok(_) => {}
             Err(Error::ESRCH) => {}
             Err(err) => {
@@ -707,7 +710,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
         }
       }
 
-      Ok(WaitStatus::PtraceEvent(pid, _sig_num, _data)) => match resume(pid, None) {
+      Ok(WaitStatus::PtraceEvent(pid, _sig_num, _data)) => match resume(pid, 0) {
         Ok(_) => {}
         Err(Error::ESRCH) => {}
         Err(err) => {
@@ -727,7 +730,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
         if pid == main_pid {
           return Ok(128 + sig_num as i32);
         }
-        match resume(pid, Some(sig_num)) {
+        match resume(pid, sig_num as c_int) {
           Ok(_) => {}
           Err(Error::ESRCH) => {}
           Err(err) => {
@@ -738,7 +741,7 @@ fn run_parent(main_pid: Pid, options: &Options) -> Result<i32> {
 
       Ok(status) => {
         debug!(pid:? = main_pid, status:? = status; "wait");
-        match resume(main_pid, None) {
+        match resume(main_pid, 0) {
           Ok(_) => {}
           Err(Error::ESRCH) => {}
           Err(err) => {
@@ -785,7 +788,6 @@ pub struct Rule {
 #[derive(Clone)]
 pub struct Options {
   pub rules: Vec<Rule>,
-  pub selective_tracing: bool,
 }
 
 pub fn prepare_sandbox(options: Option<Options>, apparmor_profile: Option<&str>) -> Result<()> {
@@ -828,12 +830,13 @@ pub fn install_sandbox(options: Options) -> Result<()> {
   }
   sigprocmask(SigmaskHow::SIG_SETMASK, Some(&SigSet::empty()), None).context("sigprocmask")?;
 
+  // Setting no_new_privs here would break setuid programs, so only use the filter if it is already set.
+  let filtered = get_no_new_privs().context("get no_new_privs")?;
   match unsafe { fork() }.context("fork")? {
     ForkResult::Child => {
       ptrace::traceme().context("ptrace::traceme")?;
       raise(Signal::SIGSTOP).context("raise SIGSTOP")?;
-      // The parent must enable TRACESECCOMP before any filtered syscall runs.
-      if options.selective_tracing {
+      if filtered {
         install_trace_filter()?;
       }
 
@@ -842,7 +845,7 @@ pub fn install_sandbox(options: Options) -> Result<()> {
 
     ForkResult::Parent { child } => {
       let err = catch_unwind(|| {
-        let status_code = match run_parent(child, &options).context("run_parent") {
+        let status_code = match run_parent(child, &options, filtered).context("run_parent") {
           Ok(result) => result,
           Err(err) => match err.downcast_ref::<SandboxError>() {
             Some(err) => {
@@ -906,7 +909,6 @@ mod tests {
 
           std::env::set_current_dir(tempdir).expect("set fixture directory");
           if let Err(err) = install_sandbox(Options {
-            selective_tracing: false,
             rules: vec![
               Rule {
                 operation: Operation::Modify,
@@ -992,7 +994,6 @@ mod tests {
     after_setup: impl Fn() -> std::io::Result<()> + Send + Sync + 'static,
   ) -> Output {
     let options = Options {
-      selective_tracing: false,
       rules: vec![
         Rule {
           operation: Operation::Modify,

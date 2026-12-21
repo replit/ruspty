@@ -58,8 +58,6 @@ pub struct SandboxRule {
 #[napi(object)]
 pub struct SandboxOptions {
   pub rules: Vec<SandboxRule>,
-  /// Use seccomp to select syscall stops. Sets no_new_privs for the command and its descendants.
-  pub selective_tracing: Option<bool>,
 }
 
 /// The options that can be passed to the constructor of Pty.
@@ -243,7 +241,6 @@ impl Pty {
         #[cfg(target_os = "linux")]
         sandbox::prepare_sandbox(
           opts.sandbox.as_ref().map(|sandbox_opts| sandbox::Options {
-            selective_tracing: sandbox_opts.selective_tracing.unwrap_or(false),
             rules: sandbox_opts
               .rules
               .iter()

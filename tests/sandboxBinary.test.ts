@@ -8,10 +8,7 @@ import { getSandboxBinaryPath, type SandboxRule } from '../wrapper';
 
 const IS_LINUX_X64 = process.platform === 'linux' && process.arch === 'x64';
 
-const suite = describe.runIf(IS_LINUX_X64).each([false, true]);
-
-suite('ruspty-sandbox binary (selective: %s)', (selective) => {
-  const tracing = selective ? ['--selective-tracing'] : [];
+describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
   let dir: string;
   let rules: Array<SandboxRule>;
 
@@ -40,16 +37,7 @@ suite('ruspty-sandbox binary (selective: %s)', (selective) => {
   function run(script: string, args: Array<string> = []) {
     return spawnSync(
       getSandboxBinaryPath(),
-      [
-        ...tracing,
-        '--rules',
-        JSON.stringify(rules),
-        ...args,
-        '--',
-        'sh',
-        '-c',
-        script,
-      ],
+      ['--rules', JSON.stringify(rules), ...args, '--', 'sh', '-c', script],
       { cwd: dir, encoding: 'utf8', input: 'from stdin' },
     );
   }
@@ -71,6 +59,27 @@ suite('ruspty-sandbox binary (selective: %s)', (selective) => {
     expect(result.status).toBe(254);
     expect(result.stderr).toContain('Deleting protected files is not allowed.');
     expect(existsSync(join(dir, 'protected', 'allowed', 'keep'))).toBe(true);
+  });
+
+  test('enforces the rules through a seccomp filter under no_new_privs', () => {
+    const result = spawnSync(
+      'setpriv',
+      [
+        '--no-new-privs',
+        getSandboxBinaryPath(),
+        '--rules',
+        JSON.stringify(rules),
+        '--',
+        'sh',
+        '-c',
+        'echo ok > protected/allowed/file; sh -c "echo nope > protected/file"',
+      ],
+      { cwd: dir, encoding: 'utf8' },
+    );
+
+    expect(result.status).toBe(254);
+    expect(existsSync(join(dir, 'protected', 'allowed', 'file'))).toBe(true);
+    expect(existsSync(join(dir, 'protected', 'file'))).toBe(false);
   });
 
   test('allows other writes, inherits stdio and passes the exit code through', () => {
@@ -108,13 +117,7 @@ suite('ruspty-sandbox binary (selective: %s)', (selective) => {
   test('exits with 127 when the command does not exist', () => {
     const result = spawnSync(
       getSandboxBinaryPath(),
-      [
-        ...tracing,
-        '--rules',
-        JSON.stringify(rules),
-        '--',
-        'ruspty-no-such-command',
-      ],
+      ['--rules', JSON.stringify(rules), '--', 'ruspty-no-such-command'],
       { encoding: 'utf8' },
     );
 
