@@ -51,7 +51,8 @@ const TRACED_SYSCALLS: [Sysno; 15] = [
   Sysno::openat2,
 ];
 
-/// Install a seccomp filter that stops the tracee at [TRACED_SYSCALLS] and nowhere else.
+/// Install a seccomp filter that stops the tracee at [TRACED_SYSCALLS] and nowhere else, except
+/// that `open` and `openat` only stop it when they open for writing, like [get_syscall_targets].
 fn install_trace_filter() -> Result<()> {
   let instruction = |code, jf, k| libc::sock_filter {
     code: code as u16,
@@ -61,16 +62,36 @@ fn install_trace_filter() -> Result<()> {
   };
   // There is no architecture check: get_syscall_targets reads the same raw syscall number.
   let nr = std::mem::offset_of!(libc::seccomp_data, nr) as u32;
-  let mut filter = vec![instruction(
-    libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
-    0,
-    nr,
-  )];
+  let args = std::mem::offset_of!(libc::seccomp_data, args) as u32;
+  let ld = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+  let jeq = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+  let mut filter = vec![instruction(ld, 0, nr)];
   for sysno in TRACED_SYSCALLS {
-    // Skip the next instruction unless this is the syscall.
-    let jeq = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
-    filter.push(instruction(jeq, 1, sysno.id() as u32));
-    filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_TRACE));
+    let flags_arg = match sysno {
+      Sysno::open => 1,
+      Sysno::openat => 2,
+      _ => {
+        // Skip the next instruction unless this is the syscall.
+        filter.push(instruction(jeq, 1, sysno.id() as u32));
+        filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_TRACE));
+        continue;
+      }
+    };
+    // Skip the next 7 instructions unless this is the syscall. They decide on their own, so the
+    // syscall number they overwrite is not needed afterwards.
+    filter.push(instruction(jeq, 7, sysno.id() as u32));
+    // The flags are an int: on little-endian x86_64, the low half of the 64-bit argument.
+    filter.push(instruction(ld, 0, args + 8 * flags_arg));
+    filter.push(instruction(
+      libc::BPF_ALU | libc::BPF_AND | libc::BPF_K,
+      0,
+      OFlag::O_ACCMODE.bits() as u32,
+    ));
+    for accmode in [OFlag::O_WRONLY, OFlag::O_RDWR] {
+      filter.push(instruction(jeq, 1, accmode.bits() as u32));
+      filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_TRACE));
+    }
+    filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_ALLOW));
   }
   filter.push(instruction(libc::BPF_RET, 0, libc::SECCOMP_RET_ALLOW));
   let program = libc::sock_fprog {

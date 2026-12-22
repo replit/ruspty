@@ -82,6 +82,30 @@ describe.runIf(IS_LINUX_X64)('ruspty-sandbox binary', () => {
     expect(existsSync(join(dir, 'protected', 'file'))).toBe(false);
   });
 
+  test('lets read-only opens through and blocks read-write opens under no_new_privs', () => {
+    spawnSync('sh', ['-c', 'echo content > protected/file'], { cwd: dir });
+    const result = spawnSync(
+      'setpriv',
+      [
+        '--no-new-privs',
+        getSandboxBinaryPath(),
+        '--rules',
+        JSON.stringify(rules),
+        '--',
+        'sh',
+        '-c',
+        'cat protected/file; sh -c "exec 3<>protected/file"',
+      ],
+      { cwd: dir, encoding: 'utf8' },
+    );
+
+    expect(result.status).toBe(254);
+    expect(result.stdout).toBe('content\n');
+    expect(result.stderr).toContain(
+      'Modifying protected files is not allowed.',
+    );
+  });
+
   test('allows other writes, inherits stdio and passes the exit code through', () => {
     const result = run(
       'cat > out && echo ok > protected/allowed/file && cat out && exit 7',
